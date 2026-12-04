@@ -9,6 +9,7 @@ import {
   type MemoryScope,
   type Task,
   type TaskKind,
+  type TaskSource,
   type Usage,
   emptyUsage,
   sameValue,
@@ -26,6 +27,7 @@ import {
   validateSettings,
 } from "./agents.ts";
 import type { Budget } from "./budget.ts";
+import { type Library, librarySection } from "./library.ts";
 import { type Memory, recallSection } from "./memory.ts";
 import { MODE, WORKDIR } from "./config.ts";
 import { claudeProvider } from "./providers/claude.ts";
@@ -85,6 +87,7 @@ export class Orchestrator {
     private store: Store,
     private budget: Budget,
     private memory?: Memory,
+    private library?: Library,
   ) {}
 
   async init() {
@@ -201,12 +204,17 @@ export class Orchestrator {
   }
 
   /** A request from the user. Without an explicit agent it goes to the Manager, who plans and delegates. */
-  createTask(input: CreateTaskInput, actor?: Actor): Task {
+  createTask(input: CreateTaskInput, actor?: Actor, origin?: { source: TaskSource; sourceRef?: string }): Task {
     const prompt = input.prompt.trim();
     if (!prompt) throw new Error("Nội dung task trống");
     const agentId = input.agentId && this.configs.has(input.agentId) ? input.agentId : MANAGER_ID;
     if (!this.configs.get(agentId)!.enabled) throw new Error(`${this.configs.get(agentId)!.name} đang tắt`);
-    return this.enqueue({ agentId, prompt, title: clip(prompt, 60), kind: "task", createdBy: actor });
+    return this.enqueue({ agentId, prompt, title: clip(prompt, 60), kind: "task", createdBy: actor, ...origin });
+  }
+
+  /** Whether an agent exists and is switched on (for schedules and chat bots). */
+  agentEnabled(id: string) {
+    return !!this.configs.get(id)?.enabled;
   }
 
   private enqueue(p: {
@@ -217,6 +225,8 @@ export class Orchestrator {
     parentId?: string;
     createdBy?: Actor;
     followUpOf?: string;
+    source?: TaskSource;
+    sourceRef?: string;
   }): Task {
     const task: Task = {
       id: randomUUID(),
@@ -226,8 +236,10 @@ export class Orchestrator {
       parentId: p.parentId,
       kind: p.kind,
       createdBy: p.createdBy?.name,
-      createdById: p.createdBy?.id,
+      createdById: p.createdBy?.id || undefined,
       followUpOf: p.followUpOf,
+      source: p.source,
+      sourceRef: p.sourceRef,
       status: "queued",
       createdAt: Date.now(),
       usage: emptyUsage(),
@@ -541,15 +553,54 @@ export class Orchestrator {
     };
   }
 
-  /** Find what the office already knows about this task and hand it to the agent. */
+  private libraryApi(library: Library, emit: (e: EmitInput) => void) {
+    return {
+      search: (query: string, limit?: number) => {
+        const hits = library.search(query, limit ?? 5);
+        emit({
+          type: "memory",
+          activity: "search",
+          tool: "library_search",
+          summary: `Tra tài liệu: "${clip(query, 50)}" → ${hits.length} đoạn`,
+          detail: hits.map((h) => `- ${h.name} (đoạn ${h.chunk + 1})`).join("\n") || undefined,
+        });
+        return hits;
+      },
+      list: () => library.list(),
+    };
+  }
+
+  /** What the office knows about this task (memories, document passages), to hand to the agent. */
   private async autoRecall(task: Task, agentId: string, runId: string, emit: (e: EmitInput) => void) {
-    if (!this.memory?.settings.autoRecall || task.kind === "review") return undefined;
+    if (task.kind === "review") return undefined;
+    const parts = [await this.recallMemories(task, agentId, runId, emit), this.recallDocuments(task, emit)].filter(Boolean);
+    return parts.length ? parts.join("\n\n") : undefined;
+  }
+
+  /** Search text for a task: the work itself, not the wrapper added around delegated work. */
+  private recallQuery(task: Task) {
+    return clip(task.prompt.replace(/^\[Việc do Manager giao[^\n]*\n+/, "").split(/\n## Bối cảnh/)[0], 500);
+  }
+
+  private recallDocuments(task: Task, emit: (e: EmitInput) => void) {
+    const lib = this.library;
+    if (!lib?.settings.autoContext) return undefined;
+    // only passages that match well enough: a weak match is noise in the instructions
+    const hits = lib.search(this.recallQuery(task), lib.settings.contextChunks).filter((h) => h.score >= 0.3);
+    if (!hits.length) return undefined;
+    emit({
+      type: "memory",
+      activity: "search",
+      summary: `Đọc ${hits.length} đoạn tài liệu liên quan`,
+      detail: hits.map((h) => `- ${h.name} (đoạn ${h.chunk + 1})`).join("\n"),
+    });
+    return librarySection(hits);
+  }
+
+  private async recallMemories(task: Task, agentId: string, runId: string, emit: (e: EmitInput) => void) {
+    if (!this.memory?.settings.autoRecall) return undefined;
     try {
-      // search with the work itself, not the wrapper text added around delegated work
-      const query = task.prompt
-        .replace(/^\[Việc do Manager giao[^\n]*\n+/, "")
-        .split(/\n## Bối cảnh/)[0];
-      const items = await this.memory.recall(clip(query, 500), { agentId, runId });
+      const items = await this.memory.recall(this.recallQuery(task), { agentId, runId });
       if (!items.length) return undefined;
       emit({
         type: "memory",
@@ -685,10 +736,12 @@ export class Orchestrator {
       const runId = this.rootOf(task).id;
       const memory = this.memory ? this.memoryApi(this.memory, agent.id, runId, taskId, emit) : undefined;
       const memoryContext = await this.autoRecall(task, agent.id, runId, emit);
+      const library = this.library ? this.libraryApi(this.library, emit) : undefined;
       const { result, usage } = await provider.run({
         task,
         agent,
         memory,
+        library,
         memoryContext,
         skills,
         toolMode,
